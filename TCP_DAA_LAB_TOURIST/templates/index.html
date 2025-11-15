@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Tourism Route Optimizer</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+</head>
+<body>
+  <h1>🧭 Tourism Route Optimizer</h1>
+  <p>Click once to mark your <b>Hotel</b> (first) and then your <b>Tourist Spots</b> (Spot 1, Spot 2, ... clicked order).</p>
+
+  <div id="map"></div>
+  <div style="text-align:center; margin:12px;">
+    <button id="calcBtn">Find Best Route</button>
+  </div>
+  <div id="visit-log" class="panel"></div>
+
+  <script>
+    const map = L.map('map').setView([20.5937, 78.9629], 13);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+
+    const hotelIcon = L.icon({
+      iconUrl: 'https://cdn-icons-png.flaticon.com/512/2331/2331941.png',
+      iconSize: [40, 40],
+      iconAnchor: [20, 40]
+    });
+
+    const spotIcon = L.icon({
+      iconUrl: 'https://cdn-icons-png.flaticon.com/512/854/854929.png',
+      iconSize: [35, 35],
+      iconAnchor: [17, 35]
+    });
+
+    let hotel = null;
+    let spots = [];        // original clicked-order spots (objects with lat,lng)
+    let clickMarkers = []; // markers created on click (original markers)
+    let routeLayer = null;
+    let numberedMarkers = [];
+
+    const apiKey = "eyJvcmciOiI1YjNjZTM1OTc4NTExMTAwMDFjZjYyNDgiLCJpZCI6IjY1ODcxZWEwYjkxNjRiZWVhODJkMDExOTExNjMwMDA4IiwiaCI6Im11cm11cjY0In0="; // replace with your key for drawing route
+
+    map.on('click', (e) => {
+      const { lat, lng } = e.latlng;
+      if (!hotel) {
+        hotel = { lat, lng };
+        const m = L.marker([lat, lng], { icon: hotelIcon }).addTo(map)
+          .bindPopup("Hotel (Start)").openPopup();
+        clickMarkers.push(m);
+      } else {
+        const id = spots.length + 1;
+        spots.push({ lat, lng });
+        const m = L.marker([lat, lng], { icon: spotIcon }).addTo(map)
+          .bindPopup(`Spot ${id} (clicked order)`).openPopup();
+        clickMarkers.push(m);
+      }
+    });
+
+    document.getElementById('calcBtn').addEventListener('click', calculateRoute);
+
+    async function calculateRoute() {
+      if (!hotel || spots.length < 1) {
+        alert("Mark hotel first, then at least one spot.");
+        return;
+      }
+
+      const res = await fetch('/calculate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hotel, spots })
+      });
+
+      const data = await res.json();
+      if (data.error) {
+        alert("Error: " + (data.error || "unknown"));
+        return;
+      }
+
+      // draw route using ORS directions (actual driving polyline) — uses same visiting order returned by backend
+      if (routeLayer) map.removeLayer(routeLayer);
+      await drawRealRoute([hotel, ...data.best_order, hotel]);
+
+      // renumber markers to show visiting sequence (1..n)
+      addNumberedMarkers(data.best_order, data.best_order_indices);
+
+      // show visit log using backend labels (visit_log)
+      displayVisitOrder(data.visit_log, data.total_distance);
+    }
+
+    async function drawRealRoute(points) {
+      const coords = points.map(p => [p.lng, p.lat]);
+      const body = { coordinates: coords, format: "geojson" };
+
+      try {
+        const response = await fetch("https://api.openrouteservice.org/v2/directions/driving-car/geojson", {
+          method: "POST",
+          headers: {
+            "Authorization": apiKey,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(body)
+        });
+        const json = await response.json();
+        const routeCoords = json.features[0].geometry.coordinates.map(c => [c[1], c[0]]);
+        routeLayer = L.polyline(routeCoords, { color: "#007bff", weight: 5 }).addTo(map);
+        map.fitBounds(routeLayer.getBounds(), { padding: [30, 30] });
+      } catch (err) {
+        console.error("Directions draw failed:", err);
+        alert("Could not draw driving route (check ORS key).");
+      }
+    }
+
+    function addNumberedMarkers(bestOrderCoords, bestOrderIndices) {
+      // remove previous numbered markers
+      if (numberedMarkers.length) {
+        numberedMarkers.forEach(m => map.removeLayer(m));
+        numberedMarkers = [];
+      }
+      // optional: hide original click markers (so map isn't cluttered)
+      clickMarkers.forEach(m => map.removeLayer(m));
+      clickMarkers = [];
+
+      // Start marker
+      const startMk = L.marker([hotel.lat, hotel.lng], {
+        icon: L.divIcon({
+          className: 'number-marker',
+          html: `<div class="num start">Start</div>`,
+          iconSize: [40, 45],
+          iconAnchor: [20, 45]
+        })
+      }).addTo(map);
+      numberedMarkers.push(startMk);
+
+      // Add numbered markers in visiting order
+      bestOrderCoords.forEach((pt, idx) => {
+        // bestOrderIndices gives original spot numbers (1..n)
+        const originalSpotNumber = bestOrderIndices[idx];
+        const num = idx + 1; // visiting sequence number
+        const marker = L.marker([pt.lat, pt.lng], {
+          icon: L.divIcon({
+            className: 'number-marker',
+            html: `<div class="num">${num}</div>`,
+            iconSize: [40, 45],
+            iconAnchor: [20, 45]
+          })
+        }).addTo(map);
+        marker.bindPopup(`Visit ${num} (original Spot ${originalSpotNumber})`);
+        numberedMarkers.push(marker);
+      });
+
+      // End marker (hotel again)
+      const endMk = L.marker([hotel.lat, hotel.lng], {
+        icon: L.divIcon({
+          className: 'number-marker',
+          html: `<div class="num end">End</div>`,
+          iconSize: [40, 45],
+          iconAnchor: [20, 45]
+        })
+      }).addTo(map);
+      numberedMarkers.push(endMk);
+    }
+
+    function displayVisitOrder(logs, total) {
+      const div = document.getElementById('visit-log');
+      div.innerHTML = `<h2>Visit Plan</h2>`;
+      logs.forEach((l, i) => {
+        div.innerHTML += `<p><b>${i + 1}.</b> From <strong>${l.from_label}</strong> → <strong>${l.to_label}</strong> — <span style="color:#007bff;">${l.distance_km} km</span></p>`;
+      });
+      div.innerHTML += `<hr><p><b>Total Distance:</b> ${total} km</p>`;
+    }
+  </script>
+</body>
+</html>
